@@ -137,8 +137,12 @@ def classify_attack_type(reqs: list[str], uas: list[str]) -> str:
             "mglndd",
             "phpinfo",
             ".php",
-            "/admin",
-            "/login",
+            "/admin/",
+            "login.cgi",
+            "login.asp",
+            "login.jsp",
+            "logon.html",
+            "logon.aspx",
         ]
     ):
         return "Exploit RCE / Paneles Admin (Hikvision SDK, Cisco, OWA, PHP)"
@@ -307,6 +311,14 @@ def main() -> None:
         for x in os.environ.get("ALLOWED_CLIENT_IPS", "").split(",")
         if x.strip() and "/" not in x
     }
+    # Auto-detectar siempre la IP pública actual de la Raspberry Pi para jamás autobloquearla
+    try:
+        with urllib.request.urlopen("https://api.ipify.org", timeout=5) as r:
+            current_wan_ip = r.read().decode("utf-8").strip()
+            if current_wan_ip:
+                admin_ips.add(current_wan_ip)
+    except Exception:
+        pass
     social_bots = {
         "108.174.5.113",
         "103.20.93.40",
@@ -387,15 +399,54 @@ def main() -> None:
                 "ua": prev_u.get("ua", ua0),
             }
 
-    attackers = dict(historical_attackers)
+    # Identificar primero TODAS las IPs con acceso válido verificado a cualquiera de los sistemas
+    # (Odoo login 303 / sesión /odoo, Portal IA /screenshots/, o 29N Elecciones) para que jamás sean tratadas como ataque.
+    verified_valid_ips = set(admin_ips) | set(legit_users.keys())
+    for ip, evs in all_by_ip.items():
+        reqs = [e["req"] for e in evs]
+        has_valid_session = any(
+            (
+                e["status"] in (200, 303, 304)
+                and any(
+                    k in e["req"]
+                    for k in [
+                        "/odoo",
+                        "/web/assets/",
+                        "/websocket",
+                        "/web/webclient/",
+                        "/web/dataset/",
+                        "/screenshots/",
+                        "/Style/main.css",
+                        "/js/ideology_test.js",
+                        "/js/profile_wizard.js",
+                        "/Style/navbar.css",
+                        "/secure",
+                    ]
+                )
+            )
+            or (e["status"] == 303 and "/web/login" in e["req"])
+            for e in evs
+        )
+        has_explicit_exploit = any(
+            k in r.lower()
+            for r in reqs
+            for k in [".env", ".git", ".kube", ".docker", ".npmrc", "wp-login", "xmlrpc.php", "sdk/weblanguage"]
+        )
+        if has_valid_session and not has_explicit_exploit:
+            verified_valid_ips.add(ip)
+
+    attackers = {
+        k: v
+        for k, v in historical_attackers.items()
+        if k not in verified_valid_ips
+    }
     for ip, evs in sorted(all_by_ip.items(), key=lambda x: x[1][0]["dt_cet"]):
         if (
             ip.startswith("172.19.")
             or ip.startswith("172.20.")
             or ip.startswith("127.")
             or ip.startswith("192.168.")
-            or ip in admin_ips
-            or ip in legit_users
+            or ip in verified_valid_ips
             or ip in social_bots
             or ip.startswith("5.102.169.")
             or ip == "217.61.226.205"
@@ -443,7 +494,9 @@ def main() -> None:
                     "sellers.json",
                     "api/session/properties",
                     "/admin/",
-                    "/login",
+                    "login.cgi",
+                    "login.asp",
+                    "login.jsp",
                     "/vpn",
                     "t3 12.1.2",
                     "\\x16\\x03",
@@ -559,9 +612,11 @@ def main() -> None:
     ]
     all_targets = cidr_list_str + individual_ips
 
+    allow_rules = [f"allow {aip};" for aip in sorted(admin_ips)]
     blocklist_conf = "\n".join(
         [
             "# 00_blocklist_ips.conf — Bloqueo Global SOC 29N",
+            *allow_rules,
             *[f"deny {t};" for t in all_targets],
         ]
     ) + "\n"
